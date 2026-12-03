@@ -37,11 +37,12 @@ def test_grid_is_the_lcm_of_the_applicable_constraints():
 
 def test_auto_derives_powers_of_two_up_to_the_frame():
     # The 8192-frame recipe's shape.
-    assert resolve_seq_ladder(config(max_seq_len=8192, seq_buckets="auto")) == (1024, 2048, 4096, 8192)
+    assert resolve_seq_ladder(config(max_seq_len=8192, seq_buckets="auto")) == (4096, 8192)
     # A frame at or below the floor collapses to one rung.
-    assert resolve_seq_ladder(config(max_seq_len=1024, seq_buckets="auto")) == (1024,)
+    assert resolve_seq_ladder(config(max_seq_len=2560, seq_buckets="auto")) == (2560,)
+    assert resolve_seq_ladder(config(max_seq_len=4096, seq_buckets="auto")) == (4096,)
     # Off the powers of two, the frame is still the top rung.
-    assert resolve_seq_ladder(config(max_seq_len=2560, seq_buckets="auto")) == (1024, 2048, 2560)
+    assert resolve_seq_ladder(config(max_seq_len=10240, seq_buckets="auto")) == (4096, 8192, 10240)
 
 
 def test_explicit_ladder_is_parsed_sealed_and_checked():

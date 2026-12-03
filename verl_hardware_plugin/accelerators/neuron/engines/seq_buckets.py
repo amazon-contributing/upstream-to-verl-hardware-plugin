@@ -17,10 +17,8 @@ keeps the single `max_seq_len` frame and skips every check, so bucketing off is 
 from bisect import bisect_left
 from math import ceil, lcm, log2
 
-#: Narrowest rung a derived ("auto") ladder starts at. Below roughly a thousand positions a decoder
-#: layer's forward is sub-millisecond, so a narrower rung buys nothing and costs a compiled graph
-#: per gradient mode. Raised to the grid when the grid is wider.
-SEQ_FLOOR = 1024
+#: Start the automatic ladder at 4096 tokens to limit compiled shapes per gradient mode.
+SEQ_FLOOR = 4096
 
 #: The Neuron flash kernels' sequence tile.
 NEURON_SEQ_TILE = 512

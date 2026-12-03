@@ -30,7 +30,7 @@ checkout_source() {
 }
 
 checkout_source torchtitan-neuron https://github.com/aws-neuron/torchtitan-neuron.git b7582e986586051d7be85d03956afe169624aeda
-checkout_source vllm-neuron https://github.com/vllm-project/vllm-neuron.git eb6cb360f7cff6082e22a9437d8ce0ba3891304a
+checkout_source vllm-neuron https://github.com/czkkkkkk/vllm-neuron.git 38ecd0e31db2bfd39ff2c234079277e36d5ace07
 
 excluded_packages=(
     # NIXL's metapackage requests both CUDA variants. Neuron uses only CUDA 12.

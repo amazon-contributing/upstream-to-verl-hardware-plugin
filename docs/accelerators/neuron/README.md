@@ -1,9 +1,9 @@
 # Run verl on AWS Trainium
 
 This experimental backend runs **verl 0.9.1** with native Neuron TorchTitan
-training and vLLM-Neuron rollout, with token sampling on CPU. This guide covers
-environment setup and a small GRPO example using Qwen3-0.6B and GSM8K on one
-Trainium2 host.
+training and vLLM-Neuron rollout. Dense Qwen3 samples over the full vocabulary
+on device by default. This guide covers environment setup and a small GRPO example
+using Qwen3-0.6B and GSM8K on one Trainium2 host.
 
 ## 1. Set up the environment
 
@@ -263,10 +263,6 @@ the FP32 GDN parameters in the hybrid decoder. `update_weights_bucket_megabytes`
 controls the bucket size. Remove
 `weight_sync_cpu_gather_threshold_bytes` from existing job overrides.
 
-We use CPU sampling because vLLM-Neuron's current on-device sampler limits
-sampling to at most 256 candidates, even with `top_k: -1`. Speculative
-decoding is the exception; see below.
-
 For a TP8/FSDP8 actor placed on all 64 logical NeuronCores of a Trainium2
 node, set `VERL_NEURON_ACTOR_CORE_ORDER=tp8_fsdp8` in every actor worker's
 environment. Before selecting a device, each consecutive group of 64 actor
@@ -274,6 +270,27 @@ ranks checks its actual Ray node IDs and exclusive core leases. A 64-rank
 group split across nodes or sharing those cores cannot enable this mapping.
 Leave the variable unset for the example above and other partial-node allocations; each
 worker then keeps the core assigned by Ray.
+
+### Full-vocabulary on-device sampling
+
+The setup script pins a vLLM-Neuron revision that implements Gumbel-max on device.
+The example above samples from
+`softmax(logits / temperature)` over the whole vocabulary and returns the
+sampled token's log-probability when `calculate_log_probs: true`. This works
+with ordinary and speculative rollout. [vLLM-Neuron implementation](https://github.com/czkkkkkk/vllm-neuron/pull/4)
+
+The engine chooses its sampler at startup. To use the full vocabulary, set
+`top_k: -1` and `top_p: 1.0` for training and sampled validation. Greedy
+requests can use the same engine. If either configuration calls for top-k or
+top-p filtering, ordinary rollout uses the host sampler and speculative rollout
+uses the capped on-device sampler described below. Older vLLM-Neuron builds
+that lack `full_vocab_gumbel` also use those samplers.
+
+To select the host or capped sampler explicitly, set
+`actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.neuron_config.on_device_sampling_config.full_vocab_gumbel`
+to `false`. This also supports jobs that choose their filters per request. Set
+the flag to `true` to require full-vocabulary sampling. Sampled requests with
+filters fail on a full-vocabulary engine.
 
 ### Speculative decoding (experimental)
 
@@ -284,8 +301,6 @@ rollout engine arguments:
 ```yaml
 actor_rollout_ref:
   rollout:
-    calculate_log_probs: false
-    top_k: 256
     engine_kwargs:
       vllm:
         speculative_config:
@@ -294,24 +309,15 @@ actor_rollout_ref:
           num_speculative_tokens: 15
 ```
 
-The plugin then switches this rollout to vLLM-Neuron's on-device sampler and
-rejection sampler, because the CPU sampler cannot verify draft tokens. This
-differs from the default rollout in two ways:
+At each draft position the rejection sampler samples from the target
+distribution and accepts the draft token only if the two match. With the
+default full-vocabulary sampler, `calculate_log_probs: true` returns the
+log-probability of each emitted token.
 
-- **At most 256 candidates.** The on-device sampler keeps at most 256
-  candidates per token. Set `top_k` between 1 and 256 for sampled requests
-  (training and, when `val_kwargs.do_sample` is true, validation). The
-  plugin rejects `top_k: -1` instead of capping it silently. Greedy requests
-  (temperature 0) are unaffected.
-- **No rollout log-probabilities.** The rejection sampler returns token ids
-  only. Keep `calculate_log_probs: false`; the actor computes the GRPO log
-  probabilities. Requests that ask for log-probabilities fail.
-
-Speculative decoding does not otherwise change the sampling distribution. At
-each draft position the rejection sampler samples a token from the target
-distribution and accepts the draft token only if the two match, so every
-emitted token is a target sample; the draft only sets how many positions one
-step advances.
+When using the capped sampler, set `top_k` between 1 and 256 for every
+sampled request, including sampled validation. Set `calculate_log_probs: false`
+so the actor computes the GRPO log-probabilities. The capped rejection sampler
+returns token IDs only.
 
 Set `method` explicitly. The plugin fails at startup for other speculative
 methods, for the Qwen3.8 rollout, and for verl's MTP rollout. vLLM-Neuron also

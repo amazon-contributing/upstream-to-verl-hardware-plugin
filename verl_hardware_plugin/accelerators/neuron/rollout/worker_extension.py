@@ -307,6 +307,9 @@ class NeuronWorkerExtension:
             runner._verl_sampling_mask = mask
             return mask
 
+        # vLLM-Neuron's full_vocab_gumbel sampler scores each sampled token on device, also when speculating.
+        device_logprobs = bool(getattr(runner, "_device_sampled_logprobs", False))
+
         def sample(model_output_tensor, spec_decode_metadata=None):
             metadata = runner.input_batch.sampling_metadata
             _validate_sampling_metadata(metadata)
@@ -314,7 +317,7 @@ class NeuronWorkerExtension:
                 # vLLM-Neuron's on-device rejection sampler returns accepted token ids only.
                 if not runner.on_device_sampling:
                     raise NotImplementedError("Neuron speculative decoding requires the on-device sampler")
-                if metadata.max_num_logprobs is not None:
+                if metadata.max_num_logprobs is not None and not device_logprobs:
                     raise ValueError("Neuron speculative decoding does not return rollout log-probabilities")
                 return original_sample(model_output_tensor, spec_decode_metadata)
             if getattr(runner, "_jf_active_tokens", None):
@@ -344,7 +347,7 @@ class NeuronWorkerExtension:
                     return original_sample(logits, spec_decode_metadata)
                 finally:
                     runner.input_batch.sampling_metadata = metadata
-            if metadata.max_num_logprobs is None:
+            if metadata.max_num_logprobs is None or device_logprobs:
                 return original_sample(model_output_tensor, spec_decode_metadata)
             return native_sample_logprobs(runner, model_output_tensor, vocab_size, banned)
 

@@ -281,10 +281,15 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
 
 
 @pytest.mark.parametrize(
-    "on_device,max_num_logprobs,error",
-    [(True, None, None), (True, 0, ValueError), (False, None, NotImplementedError)],
+    "on_device,max_num_logprobs,error,device_logprobs",
+    [
+        (True, None, None, False),
+        (True, 0, ValueError, False),
+        (False, None, NotImplementedError, False),
+        (True, 0, None, True),  # full_vocab_gumbel: the runner returns the emitted tokens' log-probs
+    ],
 )
-def test_speculative_steps_use_the_device_rejection_sampler(on_device, max_num_logprobs, error):
+def test_speculative_steps_use_the_device_rejection_sampler(on_device, max_num_logprobs, error, device_logprobs):
     calls = []
     sampling = SimpleNamespace(all_greedy=False, deterministic=False, max_top_k=256) if on_device else None
     runner = SimpleNamespace(
@@ -294,6 +299,7 @@ def test_speculative_steps_use_the_device_rejection_sampler(on_device, max_num_l
         ),
         use_async_scheduling=False,
         on_device_sampling=on_device,
+        _device_sampled_logprobs=device_logprobs,
         vocab_size=8,
         lm_head_tp_rank=0,
         _lm_head_vocab_shard_size=lambda: 8,

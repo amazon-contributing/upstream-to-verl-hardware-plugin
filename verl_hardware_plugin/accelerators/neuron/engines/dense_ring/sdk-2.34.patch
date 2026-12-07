@@ -98,7 +98,20 @@
          return
 
      # Step 1: Compute section max. The sink lives permanently in the last column of
-@@ -4367,20 +4384,18 @@
+@@ -4131,7 +4148,11 @@
+     # to Scalar is slower even where Scalar is otherwise free. The placement logic is retained in
+     # _row_max_on_scalar and the chaining below is engine-independent; only the engine choice is off.
+     use_scalar_row_max = False
+-    row_max_chains = _row_max_chain_endpoints(k_tile_selections, ac, atp, qkmax_grp, use_scalar_row_max)
++    # The separate range_select and score-scale instructions share the Vector reduction accumulator.
++    # Read out the scaled maximum for each K tile before the next range_select overwrites it.
++    row_max_chains = None if ac.global_cp_deg is not None else _row_max_chain_endpoints(
++        k_tile_selections, ac, atp, qkmax_grp, use_scalar_row_max
++    )
+     for k_tile_idx in range(_NUM_K_TILES_IN_LARGE_TILE):
+         tile, should_process = k_tile_selections[k_tile_idx]
+
+@@ -4367,20 +4388,18 @@
                  bound0 = bufs.range_sel_lbs[:num_p, qkmax_grp] if ac.use_swa else bufs.zero_bias_tensor
                  bound1 = bufs.range_sel_ubs[:num_p, qkmax_grp]
                  comp_op1 = nl.less_equal  # k <= q + cp_offset

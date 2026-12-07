@@ -43,7 +43,7 @@ def cp_mesh():
 
 
 @pytest.mark.skipif(os.environ.get("RUN_NEURON_HARDWARE_TESTS") != "1", reason="requires Trainium ranks")
-@pytest.mark.parametrize("length", [512, 2048])
+@pytest.mark.parametrize("length", [512, 2048, 4096])
 def test_dense_ring_matches_cp1(length, cp_mesh):
     import torch
     import torch.distributed as dist

@@ -19,6 +19,8 @@ class NeuronTorchtitanEngineConfig(TorchtitanEngineConfig):
     enable_sequence_parallel: bool = False
     # The fused wqkv state-dict hook gathers each layer's full wqkv on every rank; disable for large models.
     fuse_qkv: bool = True
+    # SDK 2.34 two-pass ring and matched actor precision at CP1 and CP>1.
+    dense_ring_attention: bool = False
     log_prob_chunk_size: int = 2048
     # Narrower frames a micro-batch may pad to instead of max_seq_len, which is always the top rung.
     # "" keeps the single frame, "auto" derives power-of-two rungs, or give a comma list. Each rung

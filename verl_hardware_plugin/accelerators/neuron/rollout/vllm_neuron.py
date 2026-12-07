@@ -22,9 +22,79 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-def qwen35_rollout(model_config):
-    hf = getattr(model_config, "hf_config", None)
-    return getattr(hf, "model_type", None) in {"qwen3_5", "qwen3_5_text"}
+SPECULATIVE_METHODS = ("dflash", "eagle3")  # the methods vLLM-Neuron's V1 runner implements
+DEVICE_SAMPLER_MAX_TOP_K = 256
+
+
+def unfiltered_sampling(params, *, required):
+    temperature = params.get("temperature", 1.0)
+    top_k, top_p = params.get("top_k", -1), params.get("top_p", 1.0)
+    unfiltered = temperature == 0 or (top_k in (None, -1, 0) and top_p in (None, 1.0))
+    if required and not unfiltered:
+        raise ValueError(
+            "full_vocab_gumbel samples from the whole vocabulary. Set top_k=-1 and top_p=1 for sampled requests "
+            f"(got top_k={top_k}, top_p={top_p})"
+        )
+    return unfiltered
+
+
+def full_vocab_device_sampling(neuron_config, rollout, model_type):
+    """Select the sampler once for the engine that serves both training and validation."""
+    sampling = neuron_config.get("on_device_sampling_config", {})
+    if sampling is None:
+        return False
+    explicit = "full_vocab_gumbel" in sampling
+    if explicit:
+        value = sampling["full_vocab_gumbel"]
+        enabled = value.lower() in ("1", "true", "yes") if isinstance(value, str) else bool(value)
+        if not enabled:
+            return False
+    elif model_type != "qwen3":
+        return False
+    # verl forwards validation temperature, top_k and top_p directly to vLLM.
+    if not all(unfiltered_sampling(params, required=explicit) for params in (rollout, rollout.val_kwargs)):
+        return False
+
+    from vllm_neuron.model.neuron_config import OnDeviceSamplingConfig
+
+    # Older builds silently ignore unknown sampler options and would truncate an unfiltered request to 256 tokens.
+    supported = getattr(OnDeviceSamplingConfig(full_vocab_gumbel=True), "full_vocab_gumbel", False)
+    if explicit and not supported:
+        raise ValueError("full_vocab_gumbel requires a vLLM-Neuron build with full-vocabulary sampling support")
+    return supported
+
+
+def check_speculative_sampling(params):
+    """Reject request settings that the capped on-device speculative path cannot honor exactly."""
+    logprobs = params.get("logprobs")
+    if logprobs is not None and logprobs is not False:
+        raise ValueError(
+            "Speculative decoding on Neuron returns token ids only. Set "
+            "actor_rollout_ref.rollout.calculate_log_probs=false; the actor computes the log-probabilities"
+        )
+    temperature, top_k = params.get("temperature", 1.0), params.get("top_k", -1)
+    if temperature > 0 and not 1 <= top_k <= DEVICE_SAMPLER_MAX_TOP_K:
+        raise ValueError(
+            f"Speculative decoding on Neuron samples from at most {DEVICE_SAMPLER_MAX_TOP_K} candidates. "
+            f"Set top_k between 1 and {DEVICE_SAMPLER_MAX_TOP_K} for sampled requests (got top_k={top_k})"
+        )
+
+
+def check_speculative_rollout(config, speculative_config, full_vocab=False):
+    """Fail before compilation when the rollout configuration cannot use speculative decoding."""
+    method = speculative_config.get("method")
+    if method not in SPECULATIVE_METHODS:
+        raise ValueError(
+            f"Neuron speculative decoding supports methods {', '.join(SPECULATIVE_METHODS)}, got {method!r}"
+        )
+    if full_vocab:
+        return
+    check_speculative_sampling(
+        {"logprobs": config.calculate_log_probs, "temperature": config.temperature, "top_k": config.top_k}
+    )
+    validation = config.val_kwargs
+    if validation.do_sample:
+        check_speculative_sampling({"temperature": validation.temperature, "top_k": validation.top_k})
 
 
 def serving_environment():
@@ -55,6 +125,7 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
         pause = self.engine.pause_generation
         params = inspect.signature(pause).parameters
         if "mode" in params and "wait_for_inflight_requests" not in params:
+
             async def pause_compat(*, wait_for_inflight_requests=None, mode=None, clear_cache=True):
                 if wait_for_inflight_requests is not None:
                     if mode is not None:
@@ -117,11 +188,19 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
             async_scheduling=False,
             compilation_config={"cudagraph_mode": "NONE"},
         )
+        mtp = getattr(getattr(self, "config", None), "mtp", None)
+        if mtp is not None and mtp.enable and mtp.enable_rollout:
+            raise ValueError("Neuron rollout does not support MTP speculative decoding")
+        speculative = engine_kwargs.get("speculative_config")
+        self._speculative_decoding = speculative is not None
         # The Ray replica receives an unresolved DictConfig. Only the HTTP
         # server has loaded HFModelConfig, and its MP workers inherit this env.
-        hybrid = qwen35_rollout(getattr(self, "model_config", None))
+        model_type = self.model_config.hf_config.model_type
+        hybrid = model_type in {"qwen3_5", "qwen3_5_text"}
         os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "1" if hybrid else "0"
         if hybrid:
+            if self._speculative_decoding:
+                raise ValueError("Speculative decoding is not supported for the Qwen3.8 rollout")
             os.environ["TORCH_CACHING_PRECOMPILE"] = "0"
             os.environ["VLLM_NEURON_DISABLE_PARALLEL_TRACE"] = "1"
             from verl.workers.rollout.utils import get_vision_placeholder_token_ids
@@ -133,12 +212,14 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
                 suppressed_token_ids=get_vision_placeholder_token_ids(self.model_config.processor) or [],
             )
             return
-        # Return logits from Neuron and use vLLM's host sampler. The pinned
-        # device sampler silently caps candidates even when top_k=-1.
-        engine_kwargs.setdefault("additional_config", {}).setdefault("neuron_config", {}).update(
-            enable_structured_outputs=True,
-            on_device_sampling_config=None,
-        )
+        neuron_config = engine_kwargs.setdefault("additional_config", {}).setdefault("neuron_config", {})
+        self._full_vocab_sampling = full_vocab_device_sampling(neuron_config, self.config, model_type)
+        if self._speculative_decoding:
+            check_speculative_rollout(self.config, speculative, self._full_vocab_sampling)
+        sampler = {"max_top_k": DEVICE_SAMPLER_MAX_TOP_K} if self._speculative_decoding else None
+        if self._full_vocab_sampling:
+            sampler = {"max_top_k": DEVICE_SAMPLER_MAX_TOP_K, "full_vocab_gumbel": True}
+        neuron_config.update(enable_structured_outputs=True, on_device_sampling_config=sampler)
 
     def _get_worker_extension_cls(self):
         return "verl_hardware_plugin.accelerators.neuron.rollout.worker_extension.NeuronWorkerExtension"
@@ -164,6 +245,10 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
         )
         if unsupported:
             raise ValueError(f"Native Neuron sampling does not support {', '.join(unsupported)}")
+        if getattr(self, "_full_vocab_sampling", False):
+            unfiltered_sampling(sampling_params, required=True)
+        elif getattr(self, "_speculative_decoding", False):
+            check_speculative_sampling(sampling_params)
 
     def _postprocess_output(self, output, final_res, sampling_params):
         self._validate_output(output, sampling_params.logprobs is not None)

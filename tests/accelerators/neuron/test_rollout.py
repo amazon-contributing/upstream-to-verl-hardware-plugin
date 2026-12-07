@@ -4,6 +4,7 @@
 """CPU rollout contract tests using the same scoped server stand-ins as TPU."""
 
 import asyncio
+import copy
 import importlib
 import os
 import sys
@@ -19,6 +20,8 @@ from verl_hardware_plugin.accelerators.neuron.rollout.worker_extension import Ne
 
 
 class _FakeHttpServer:
+    model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3"))
+
     def _preprocess_engine_kwargs(self, engine_kwargs):
         pass
 
@@ -31,7 +34,10 @@ def neuron_vllm():
     upstream = ModuleType(server_module)
     upstream.vLLMHttpServer = _FakeHttpServer
     upstream.vLLMReplica = type("_FakeReplica", (), {})
-    with mock.patch.dict(sys.modules, {server_module: upstream}):
+    config_module = "vllm_neuron.model.neuron_config"
+    native = ModuleType(config_module)
+    native.OnDeviceSamplingConfig = SimpleNamespace
+    with mock.patch.dict(sys.modules, {server_module: upstream, config_module: native}):
         sys.modules.pop(target, None)
         yield importlib.import_module(target)
         sys.modules.pop(target, None)
@@ -65,15 +71,15 @@ def test_rollout_environment_does_not_autoload_training_backend(neuron_vllm):
     assert "VLLM_USE_V2_MODEL_RUNNER" not in environment
 
 
-@pytest.mark.parametrize(
-    "neuron_config", [{}, {"on_device_sampling_config": None}, {"on_device_sampling_config": {"max_top_k": 256}}]
-)
-def test_server_translates_ray_core_allocation_for_vllm_children(monkeypatch, neuron_vllm, neuron_config):
+def test_server_translates_ray_core_allocation_for_vllm_children(monkeypatch, neuron_vllm):
+    from verl.workers.config.rollout import RolloutConfig
+
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("NEURON_RT_VISIBLE_CORES", "6,7")
     monkeypatch.setenv("NEURON_VISIBLE_DEVICES", "0,1")
     instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
-    kwargs = {"additional_config": {"neuron_config": neuron_config}}
+    instance.config = RolloutConfig(name="vllm")
+    kwargs = {}
     instance._preprocess_engine_kwargs(kwargs)
     assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0"
     assert "NEURON_RT_VISIBLE_CORES" not in os.environ
@@ -82,7 +88,7 @@ def test_server_translates_ray_core_allocation_for_vllm_children(monkeypatch, ne
     assert kwargs["async_scheduling"] is False
     assert kwargs["worker_cls"] == "verl_hardware_plugin.accelerators.neuron.rollout.worker.NeuronRLWorker"
     assert kwargs["additional_config"]["neuron_config"]["enable_structured_outputs"] is True
-    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"] is None
+    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"]["full_vocab_gumbel"] is True
 
 
 def test_server_rejects_sampling_options_native_generation_cannot_honor(neuron_vllm):
@@ -192,6 +198,184 @@ def test_qwen35_rollout_configures_v2_device_sampling_before_compile(monkeypatch
         "on_device_sampling_config": {"max_top_k": 128},
     }
     assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "1"
+
+
+def speculative_config(**overrides):
+    from omegaconf import OmegaConf
+
+    config = {
+        "calculate_log_probs": False,
+        "temperature": 1.0,
+        "top_k": 256,
+        "val_kwargs": {"do_sample": True, "temperature": 0.6, "top_k": 20, "top_p": 1.0},
+        "mtp": {"enable": False, "enable_rollout": False},
+    }
+    return OmegaConf.merge(OmegaConf.create(config), OmegaConf.create(overrides))
+
+
+@pytest.mark.parametrize("method", ["dflash", "eagle3"])
+def test_speculative_decoding_selects_the_device_sampler(monkeypatch, neuron_vllm, method):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config()
+    kwargs = {"speculative_config": {"method": method, "model": "/draft", "num_speculative_tokens": 15}}
+    instance._preprocess_engine_kwargs(kwargs)
+    assert instance._speculative_decoding
+    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"] == {"max_top_k": 256}
+    assert kwargs["speculative_config"]["method"] == method
+
+
+@pytest.mark.parametrize(
+    "overrides,method,match",
+    [
+        ({}, "ngram", "supports methods dflash, eagle3"),
+        ({}, None, "supports methods dflash, eagle3"),
+        ({"calculate_log_probs": True}, "dflash", "calculate_log_probs=false"),
+        ({"top_k": -1}, "dflash", "top_k=-1"),
+        ({"top_k": 512}, "dflash", "top_k=512"),
+        ({"val_kwargs": {"top_k": -1}}, "dflash", "top_k=-1"),
+        ({"mtp": {"enable": True, "enable_rollout": True}}, "dflash", "MTP"),
+    ],
+)
+def test_speculative_decoding_rejects_unsupported_rollout_settings(monkeypatch, neuron_vllm, overrides, method, match):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config(**overrides)
+    with pytest.raises(ValueError, match=match):
+        instance._preprocess_engine_kwargs({"speculative_config": {"method": method}})
+
+
+def test_speculative_decoding_allows_greedy_validation_without_top_k(monkeypatch, neuron_vllm):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config(val_kwargs={"do_sample": False, "top_k": -1})
+    instance._preprocess_engine_kwargs({"speculative_config": {"method": "dflash"}})
+
+
+def test_speculative_decoding_is_rejected_for_the_qwen38_rollout(monkeypatch, neuron_vllm):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config()
+    instance.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_5"))
+    with pytest.raises(ValueError, match="Qwen3.8"):
+        instance._preprocess_engine_kwargs({"speculative_config": {"method": "dflash"}})
+
+
+@pytest.mark.parametrize(
+    "params,match",
+    [
+        ({"temperature": 1.0, "top_k": 256, "logprobs": True}, "token ids only"),
+        ({"temperature": 1.0, "top_k": 256, "logprobs": 0}, "token ids only"),
+        ({"temperature": 1.0, "top_k": -1}, "at most 256 candidates"),
+        ({"temperature": 1.0, "top_k": 0}, "at most 256 candidates"),
+        ({"temperature": 0.0, "top_k": -1, "logprobs": False}, None),
+        ({"temperature": 1.0, "top_k": 256, "top_p": 0.9, "logprobs": False}, None),
+    ],
+)
+def test_speculative_requests_need_token_ids_only_and_a_bounded_top_k(neuron_vllm, params, match):
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance._speculative_decoding = True
+    if match is None:
+        instance._preprocess_sampling_params(params)
+    else:
+        with pytest.raises(ValueError, match=match):
+            instance._preprocess_sampling_params(params)
+    # The fallback host sampler can serve an unfiltered request and return log-probabilities.
+    instance._speculative_decoding = False
+    instance._preprocess_sampling_params({"temperature": 1.0, "top_k": -1, "logprobs": True})
+
+
+FULL_VOCAB = {"additional_config": {"neuron_config": {"on_device_sampling_config": {"full_vocab_gumbel": True}}}}
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("engine_kwargs", [{}, FULL_VOCAB])
+def test_full_vocab_sampler_serves_log_probs_and_unfiltered_top_k(monkeypatch, neuron_vllm, speculative, engine_kwargs):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config(calculate_log_probs=True, top_k=-1, top_p=1.0, val_kwargs={"top_k": -1})
+    kwargs = copy.deepcopy(engine_kwargs)
+    if speculative:
+        kwargs["speculative_config"] = {"method": "dflash", "model": "/draft", "num_speculative_tokens": 15}
+    instance._preprocess_engine_kwargs(kwargs)
+    assert instance._full_vocab_sampling
+    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"] == {
+        "max_top_k": 256,
+        "full_vocab_gumbel": True,
+    }
+    instance._preprocess_sampling_params({"temperature": 1.0, "top_k": -1, "top_p": 1.0, "logprobs": 0})
+
+
+@pytest.mark.parametrize("sampling", [None, {"full_vocab_gumbel": False}, {"full_vocab_gumbel": "false"}])
+def test_full_vocab_opt_out_selects_host_or_capped_device_sampler(neuron_vllm, sampling):
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config(top_k=-1, val_kwargs={"top_k": -1})
+    neuron_config = {"on_device_sampling_config": sampling}
+    instance._preprocess_engine_kwargs({"additional_config": {"neuron_config": neuron_config}})
+    assert neuron_config["on_device_sampling_config"] is None
+    instance._preprocess_sampling_params({"top_k": 20, "logprobs": True})
+    with pytest.raises(ValueError, match="at most 256 candidates"):
+        instance._preprocess_engine_kwargs(
+            {
+                "additional_config": {"neuron_config": {"on_device_sampling_config": sampling}},
+                "speculative_config": {"method": "dflash"},
+            }
+        )
+
+
+def test_older_build_that_ignores_full_vocab_gumbel(neuron_vllm, monkeypatch):
+    native = sys.modules["vllm_neuron.model.neuron_config"]
+    monkeypatch.setattr(native, "OnDeviceSamplingConfig", lambda **kwargs: SimpleNamespace())
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config(top_k=-1, val_kwargs={"top_k": -1})
+    kwargs = {}
+    instance._preprocess_engine_kwargs(kwargs)
+    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"] is None
+    with pytest.raises(ValueError, match="vLLM-Neuron build"):
+        instance._preprocess_engine_kwargs(copy.deepcopy(FULL_VOCAB))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"top_k": 20},
+        {"top_p": 0.9},
+        {"val_kwargs": {"top_k": 20}},
+        {"val_kwargs": {"top_p": 0.9}},
+        {"val_kwargs": {"do_sample": False, "temperature": 0.6, "top_k": 20}},
+    ],
+)
+def test_filtered_rollout_uses_host_unless_full_vocab_is_required(monkeypatch, neuron_vllm, overrides):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    defaults = {"top_k": -1, "top_p": 1.0, "val_kwargs": {"top_k": -1}}
+    instance.config = speculative_config(**defaults)
+    instance.config.merge_with(overrides)
+    kwargs = {}
+    instance._preprocess_engine_kwargs(kwargs)
+    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"] is None
+    with pytest.raises(ValueError, match="top_k=-1 and top_p=1"):
+        instance._preprocess_engine_kwargs(copy.deepcopy(FULL_VOCAB))
+
+
+@pytest.mark.parametrize(
+    "params,match",
+    [
+        ({"temperature": 1.0, "top_k": 50}, "top_k=-1 and top_p=1"),
+        ({"temperature": 1.0, "top_p": 0.9}, "top_k=-1 and top_p=1"),
+        ({"temperature": 0.0, "top_k": 50}, None),
+        ({"temperature": 1.0, "top_k": 0, "logprobs": 0}, None),
+    ],
+)
+def test_full_vocab_requests_must_be_unfiltered(neuron_vllm, params, match):
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance._full_vocab_sampling = True
+    instance._speculative_decoding = True
+    if match is None:
+        instance._preprocess_sampling_params(params)
+    else:
+        with pytest.raises(ValueError, match=match):
+            instance._preprocess_sampling_params(params)
 
 
 def test_verl_pause_maps_to_vllm_scheduler_mode(neuron_vllm, monkeypatch):

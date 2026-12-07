@@ -1,9 +1,9 @@
 # Run verl on AWS Trainium
 
 This experimental backend runs **verl 0.9.1** with native Neuron TorchTitan
-training and vLLM-Neuron rollout, with token sampling on CPU. This guide covers
-environment setup and a small GRPO example using Qwen3-0.6B and GSM8K on one
-Trainium2 host.
+training and vLLM-Neuron rollout. Dense Qwen3 samples over the full vocabulary
+on device by default. This guide covers environment setup and a small GRPO example
+using Qwen3-0.6B and GSM8K on one Trainium2 host.
 
 ## 1. Set up the environment
 
@@ -263,9 +263,6 @@ the FP32 GDN parameters in the hybrid decoder. `update_weights_bucket_megabytes`
 controls the bucket size. Remove
 `weight_sync_cpu_gather_threshold_bytes` from existing job overrides.
 
-We use CPU sampling because vLLM-Neuron's current on-device sampler limits
-sampling to at most 256 candidates, even with `top_k: -1`.
-
 For a TP8/FSDP8 actor placed on all 64 logical NeuronCores of a Trainium2
 node, set `VERL_NEURON_ACTOR_CORE_ORDER=tp8_fsdp8` in every actor worker's
 environment. Before selecting a device, each consecutive group of 64 actor
@@ -273,6 +270,62 @@ ranks checks its actual Ray node IDs and exclusive core leases. A 64-rank
 group split across nodes or sharing those cores cannot enable this mapping.
 Leave the variable unset for the example above and other partial-node allocations; each
 worker then keeps the core assigned by Ray.
+
+### Full-vocabulary on-device sampling
+
+The setup script pins a vLLM-Neuron revision that implements Gumbel-max on device.
+The example above samples from
+`softmax(logits / temperature)` over the whole vocabulary and returns the
+sampled token's log-probability when `calculate_log_probs: true`. This works
+with ordinary and speculative rollout. [vLLM-Neuron implementation](https://github.com/czkkkkkk/vllm-neuron/pull/4)
+
+The engine chooses its sampler at startup. To use the full vocabulary, set
+`top_k: -1` and `top_p: 1.0` for training and sampled validation. Greedy
+requests can use the same engine. If either configuration calls for top-k or
+top-p filtering, ordinary rollout uses the host sampler and speculative rollout
+uses the capped on-device sampler described below. Older vLLM-Neuron builds
+that lack `full_vocab_gumbel` also use those samplers.
+
+To select the host or capped sampler explicitly, set
+`actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.neuron_config.on_device_sampling_config.full_vocab_gumbel`
+to `false`. This also supports jobs that choose their filters per request. Set
+the flag to `true` to require full-vocabulary sampling. Sampled requests with
+filters fail on a full-vocabulary engine.
+
+### Speculative decoding (experimental)
+
+Dense Qwen3 rollout can use a DFlash or EAGLE-3 draft model (`method: dflash`
+or `method: eagle3`). Pass vLLM's speculative configuration through the
+rollout engine arguments:
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    engine_kwargs:
+      vllm:
+        speculative_config:
+          method: dflash
+          model: /path/to/draft
+          num_speculative_tokens: 15
+```
+
+At each draft position the rejection sampler samples from the target
+distribution and accepts the draft token only if the two match. With the
+default full-vocabulary sampler, `calculate_log_probs: true` returns the
+log-probability of each emitted token.
+
+When using the capped sampler, set `top_k` between 1 and 256 for every
+sampled request, including sampled validation. Set `calculate_log_probs: false`
+so the actor computes the GRPO log-probabilities. The capped rejection sampler
+returns token IDs only.
+
+Set `method` explicitly. The plugin fails at startup for other speculative
+methods, for the Qwen3.8 rollout, and for verl's MTP rollout. vLLM-Neuron also
+limits DFlash to
+`max_num_seqs * (num_speculative_tokens + 1) <= 256`. Qwen3 with
+`num_speculative_tokens: 15` needs a vLLM-Neuron build whose NKI argmax falls
+back to `torch.max` above 16384 elements per partition, and `top_p < 1` needs
+its top-p fix that keeps the threshold-crossing token.
 
 ### Launch and inspect the run
 

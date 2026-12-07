@@ -1,0 +1,248 @@
+--- a/attention_cte.py
++++ b/attention_cte.py
+@@ -212,6 +212,7 @@
+     v_prior: nl.NkiTensor | None = None,
+     prior_used_len: nl.NkiTensor | None = None,
+     sink: nl.NkiTensor | None = None,
++    fixed_negmax: nl.NkiTensor | None = None,
+     sliding_window: int | None = None,
+     tp_q: bool = True,
+     tp_k: bool = False,
+@@ -444,6 +445,7 @@
+         v_prior=v_prior,
+         prior_used_len=prior_used_len,
+         sink=sink,
++        fixed_negmax=fixed_negmax,
+         sliding_window=sliding_window,
+         tp_q=tp_q,
+         tp_k=tp_k,
+@@ -487,6 +489,7 @@
+     v_prior: nl.NkiTensor | None = None,
+     prior_used_len: nl.NkiTensor | None = None,
+     sink: nl.NkiTensor | None = None,
++    fixed_negmax: nl.NkiTensor | None = None,
+     sliding_window: int | None = None,
+     tp_q: bool = True,
+     tp_k: bool = False,
+@@ -885,7 +888,9 @@
+     # of two.
+     _scale_is_pow2 = scale > 0.0 and math.frexp(scale)[0] == 0.5
+     q_prescale = 1.0
+-    if scale != 1.0 and (_uses_range_select or (_plain_causal and _scale_is_pow2 and position_bias is None)):
++    if scale != 1.0 and (
++        (_uses_range_select and global_cp_deg is None) or (_plain_causal and _scale_is_pow2 and position_bias is None)
++    ):
+         # position_bias is seeded into PSUM, so MM1 accumulates QK + bias and the evict scales
+         # the sum: mask(scale * (QK + bias)). Folding into Q gives scale * QK + bias instead, so
+         # the caller must pre-divide the bias -- which the position_bias docstring already
+@@ -991,6 +996,7 @@
+             kv_batch_id,
+             ac,
+             sink=sink,
++            fixed_negmax=fixed_negmax,
+             out_neg_max=out_neg_max,
+             out_sum_recip=out_sum_recip,
+             cp_offset=cp_offset,
+@@ -1046,6 +1052,7 @@
+                 last_batch_id,
+                 ac,
+                 sink=sink,
++                fixed_negmax=fixed_negmax,
+                 out_neg_max=out_neg_max,
+                 out_sum_recip=out_sum_recip,
+                 shard_seqlen_q_start=shard_id * batch_0_grp,
+@@ -1073,6 +1080,7 @@
+                     last_batch_id,
+                     ac,
+                     sink=sink,
++                    fixed_negmax=fixed_negmax,
+                     out_neg_max=out_neg_max,
+                     out_sum_recip=out_sum_recip,
+                     cp_offset=cp_offset,
+@@ -1180,6 +1188,7 @@
+     batch_id_kv: int,
+     ac: AttnConfig,
+     sink: nl.NkiTensor | None = None,
++    fixed_negmax: nl.NkiTensor | None = None,
+     out_neg_max: nl.NkiTensor | None = None,
+     out_sum_recip: nl.NkiTensor | None = None,
+     shard_seqlen_q_start: int = -1,
+@@ -1368,8 +1377,12 @@
+             if bufs.range_sel_lbs is not None:
+                 nisa.memset(bufs.range_sel_lbs[...], value=-1.0)
+
++    bufs.fixed_negmax = fixed_negmax is not None
+     # Allocate running statistics (persistent across sections)
+     bufs.mm1_running_max = allocator.alloc_sbuf_tensor(shape=(atp.sb_p, atp.num_grps), dtype=nl.float32)
++    if fixed_negmax is not None:
++        kernel_assert(atp.num_sections == 1, "two-pass ring attention requires a single K section per rank")
++        nisa.dma_copy(dst=bufs.mm1_running_max, src=fixed_negmax[batch_id, :, :])
+     # nisa.exponential (Vector, B1 only) subtracts max_value, whereas the nisa.activation fallback
+     # adds a bias, so the Vector exp path needs the max un-negated. It is allocated here, beside the
+     # running max it mirrors, because it must be indexed per Q group and persist across sections: a
+@@ -1543,6 +1556,7 @@
+     mm1_masked = None  # Masked and scaled (if scale != 1.0) output after MM1 (in SBUF) - produced via affine_select+TSCR or range select
+     mm1_partial_max = None  # tile-wise max after MM1
+     mm1_section_max = None  # max for section after MM1
++    fixed_negmax = False
+     mm1_running_max = None  # (persistent across sections) Running max across sections for output after MM1
+     mm1_running_max_pos = None  # (persistent across sections) mm1_running_max un-negated, for the Vector-Engine exp
+     prev_mm1_running_max = None  # Previous running max across sections for output after MM1 (used to hold value temporarily before section update)
+@@ -3155,6 +3169,9 @@
+         else True
+     )
+     if not has_any_compute_pred:
++        return
++
++    if bufs.fixed_negmax:
+         return
+
+     # Step 1: Compute section max. The sink lives permanently in the last column of
+@@ -4131,7 +4148,11 @@
+     # to Scalar is slower even where Scalar is otherwise free. The placement logic is retained in
+     # _row_max_on_scalar and the chaining below is engine-independent; only the engine choice is off.
+     use_scalar_row_max = False
+-    row_max_chains = _row_max_chain_endpoints(k_tile_selections, ac, atp, qkmax_grp, use_scalar_row_max)
++    # The separate range_select and score-scale instructions share the Vector reduction accumulator.
++    # Read out the scaled maximum for each K tile before the next range_select overwrites it.
++    row_max_chains = None if ac.global_cp_deg is not None else _row_max_chain_endpoints(
++        k_tile_selections, ac, atp, qkmax_grp, use_scalar_row_max
++    )
+     for k_tile_idx in range(_NUM_K_TILES_IN_LARGE_TILE):
+         tile, should_process = k_tile_selections[k_tile_idx]
+
+@@ -4367,20 +4388,18 @@
+                 bound0 = bufs.range_sel_lbs[:num_p, qkmax_grp] if ac.use_swa else bufs.zero_bias_tensor
+                 bound1 = bufs.range_sel_ubs[:num_p, qkmax_grp]
+                 comp_op1 = nl.less_equal  # k <= q + cp_offset
+-                kernel_assert(ac.scale == 1.0, f"range_select path doesn't support scale != 1.0 ({ac.scale=})")
++                masked = mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)]
+                 nisa.range_select(
+-                    mm1_masked_tile[:num_p, nl.ds(k_tile_idx * _K_TILE_SZ, num_f)],
++                    masked,
+                     on_true_tile=mm1_psum_tile[:num_p, :num_f],
+                     on_false_value=_FLOAT32_MIN,
+                     comp_op0=nl.greater_equal,
+                     comp_op1=comp_op1,
+                     bound0=bound0[:num_p, :1],
+                     bound1=bound1[:num_p, :1],
+-                    reduce_op=_nl_opcode.maximum,
+-                    reduce_res=row_max_reduce_res,
+-                    reduce_cmd=row_max_reduce_cmd,
+                     range_start=tile.k_start_pos,
+                 )
++                _emit_row_max_evict(masked, masked, ac.scale, row_max_reduce_res, row_max_reduce_cmd, row_max_on_scalar)
+
+         else:  # no masking
+             _emit_row_max_evict(
+--- a/ring_attention_fwd.py
++++ b/ring_attention_fwd.py
+@@ -32,7 +32,7 @@
+
+ # Maximum number of Q groups to process per output tile in the reduction
+ # and normalization loops.
+-_MAX_GRPS_PER_TILE = 128
++_MAX_GRPS_PER_TILE = 64
+ _FULLY_MASKED_LSE_THRESHOLD = -1.0e30
+
+
+@@ -439,10 +439,10 @@
+
+     # Pre-allocate output buffers: [sb_p, max_grps_per_tile, d] tensors.
+     # Reused across batch iterations and group tiles.
+-    o_prev_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.bfloat16)
+-    o_curr_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.bfloat16)
+-    o_new = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.bfloat16)
+-    o_tmp = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.bfloat16)
++    o_prev_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.float32)
++    o_curr_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.float32)
++    o_new = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.float32)
++    o_tmp = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.float32)
+
+     # Checkpoint after pre-allocated buffers — _reduce_attention_stats allocates
+     # temporaries that must be freed after each batch iteration.
+@@ -646,7 +646,7 @@
+
+     # Tiled normalization — process up to _MAX_GRPS_PER_TILE groups per iteration
+     max_grps_per_tile = min(grp_count, _MAX_GRPS_PER_TILE)
+-    o_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.bfloat16)
++    o_sb = allocator.alloc_sbuf_tensor(shape=(sb_p, max_grps_per_tile, d), dtype=nl.float32)
+
+     # Full (sb_p-row) groups first, then the partial final group if this shard owns it.
+     has_partial = last_grp_rows < sb_p
+@@ -889,6 +889,8 @@
+     bound_min: nl.NkiTensor = None,
+     bound_max: nl.NkiTensor = None,
+     out_dtype: nki.dtype = None,
++    return_negmax: bool = False,
++    fixed_negmax: nl.NkiTensor = None,
+ ):
+     """
+     Ring attention forward using attention_cte with HBM I/O.
+@@ -923,9 +925,7 @@
+         replica_groups (list): Replica groups for collective communication.
+         num_workers (int): Number of workers in the ring.
+         softmax_scale (float): Softmax scale factor. Default: 1/sqrt(d).
+-            When use_causal_mask=True, the caller must pre-scale Q by
+-            softmax_scale before calling this kernel, and pass
+-            softmax_scale=1.0 (attention_cte requires scale=1.0 in CP mode).
++            Applied to the FP32 QK product before the softmax maximum.
+         use_causal_mask (bool): Whether to apply causal masking.
+         striped_input (bool): Whether input is striped (requires use_causal_mask=True).
+         training (bool): Whether to output LSE for backward pass. Default: False.
+@@ -1037,9 +1037,6 @@
+         )
+
+     softmax_scale = softmax_scale or (1.0 / float(d**0.5))
+-    # When using causal mask with CP mode, attention_cte requires scale=1.0.
+-    # The caller must pre-scale Q by softmax_scale before invoking this kernel.
+-    attn_scale = 1.0 if use_causal_mask else softmax_scale
+
+     """
+     LNC info — needed for _normalize_and_write_output to write only this
+@@ -1130,7 +1127,7 @@
+         q,
+         k,
+         v,
+-        scale=attn_scale,
++        scale=softmax_scale,
+         causal_mask=use_causal_mask,
+         tp_q=tp_q,
+         tp_k=tp_k,
+@@ -1140,6 +1137,8 @@
+         global_cp_deg=num_workers if use_causal_mask else None,
+         cp_striped_input=striped_input,
+         skip_output_normalization=True,
++        fixed_negmax=fixed_negmax,
++        out_dtype=nl.float32,
+         bound_min=bound_min,
+         bound_max=bound_max,
+     )
+@@ -1188,7 +1187,7 @@
+             q,
+             nxt_k,
+             nxt_v,
+-            scale=attn_scale,
++            scale=softmax_scale,
+             causal_mask=use_causal_mask,
+             tp_q=tp_q,
+             tp_k=tp_k,
+@@ -1198,6 +1197,8 @@
+             global_cp_deg=num_workers if use_causal_mask else None,
+             cp_striped_input=striped_input,
+             skip_output_normalization=True,
++            fixed_negmax=fixed_negmax,
++            out_dtype=nl.float32,
+             bound_min=bound_min,
+             bound_max=bound_max,
+         )
+@@ -1243,6 +1244,9 @@
+             shard_id,
+             allocator,
+         )
++
++    if return_negmax:
++        return neg_max_prev
+
+     # Normalize output and compute LSE
+     _normalize_and_write_output(

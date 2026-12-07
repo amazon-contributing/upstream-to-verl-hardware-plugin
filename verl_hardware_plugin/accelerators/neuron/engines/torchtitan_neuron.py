@@ -81,7 +81,13 @@ def actor_engine() -> TorchTitanNeuronEngineWithLMHead:
 
 @contextmanager
 def native_config_overrides(
-    hf_config, optimizer_config=None, parallel_dims=None, *, sequence_parallel=False, fuse_qkv=True
+    hf_config,
+    optimizer_config=None,
+    parallel_dims=None,
+    *,
+    sequence_parallel=False,
+    fuse_qkv=True,
+    dense_ring_attention=False,
 ):
     """Scope Neuron defaults to construction of this worker's TorchTitan trainer."""
     from torchtitan.models import qwen3
@@ -98,6 +104,10 @@ def native_config_overrides(
     def model_registry(*args, **kwargs):
         spec = original_registry(*args, **kwargs)
         spec.model.enable_weight_tying = bool(hf_config.tie_word_embeddings)
+        if dense_ring_attention and not hybrid:
+            from .dense_ring import parallelize_dense_ring
+
+            spec.parallelize_fn = partial(parallelize_dense_ring, spec.parallelize_fn)
         return spec
 
     training_config = titan_impl.TrainingConfig
@@ -208,6 +218,7 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             parallel_dims,
             sequence_parallel=engine_config.enable_sequence_parallel,
             fuse_qkv=engine_config.fuse_qkv,
+            dense_ring_attention=engine_config.dense_ring_attention,
         ):
             super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
         # FSDP shards over dp_shard x cp. verl scales its loss by DP only.

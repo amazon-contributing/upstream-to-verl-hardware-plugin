@@ -252,9 +252,26 @@ YAML
 The training sequence length is `512 + 512 = 1024`. Keep
 `torchtitan.max_seq_len` equal to the prompt plus response limit and divisible by
 512 when changing these values. This backend uses fixed micro-batches and padded
-inputs. CP, EP, and PP remain one; packed inputs, offloading, MoE, quantization,
+inputs. The example uses CP1, EP1 and PP1. Packed inputs, offloading, MoE, quantization,
 learned critics, multimodal inputs, colocated rollout, and multi-node jobs are
 outside the supported configuration.
+
+Dense Qwen3 on Trainium2 with SDK 2.34 can opt into the experimental
+`dense_ring_attention` precision policy. Set the field on both
+`actor_rollout_ref.actor.torchtitan` and `actor_rollout_ref.ref.torchtitan`.
+Use the same setting on the CP1 baseline for a parity comparison. Each rank
+owns a contiguous slice of query positions. Two sweeps circulate BF16 K/V
+blocks, first to find each row's global maximum and then to combine the
+weighted values in FP32. Attention inputs and outputs stay BF16. The policy
+also uses FP32 residual additions and vocabulary projection and compiles the
+feed-forward regions when model compilation is enabled.
+
+The plugin patches private copies of the pinned NKI Library sources in the
+worker's temporary directory using `git apply`. The two-pass kernel handles
+causal BF16 inputs accepted by the SDK fused ring with at most 10,240 tokens
+per rank. Other inputs follow the SDK dispatcher. The hybrid Qwen3.8 model
+uses its existing attention and GDN implementations. The dense actor replay
+covers 512-token frames at TP4 with CP2 and CP4.
 
 The `neuron_nixl` sender assembles BF16 buckets from live TorchTitan shards on
 Trainium. NIXL transfers each TP rank's slices into a rollout HBM buffer.

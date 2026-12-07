@@ -194,22 +194,6 @@ def test_qwen35_rollout_configures_v2_device_sampling_before_compile(monkeypatch
     assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "1"
 
 
-def test_rollout_selects_its_interpreter_only_for_the_server(neuron_vllm, monkeypatch, tmp_path):
-    python = tmp_path / "rollout" / "bin" / "python"
-    python.parent.mkdir(parents=True)
-    python.touch(mode=0o755)
-    env = {"LD_LIBRARY_PATH": "/efa", "KEEP": "yes"}
-    monkeypatch.delenv("VERL_NEURON_ROLLOUT_PYTHON", raising=False)
-    assert neuron_vllm.serving_runtime_env(env) == {"env_vars": env}
-    monkeypatch.setenv("VERL_NEURON_ROLLOUT_PYTHON", str(python))
-    runtime = neuron_vllm.serving_runtime_env(env)
-    assert runtime["py_executable"] == str(python)
-    assert runtime["env_vars"]["VIRTUAL_ENV"] == str(python.parent.parent)
-    assert runtime["env_vars"]["PATH"].split(os.pathsep)[0] == str(python.parent)
-    assert runtime["env_vars"]["LD_LIBRARY_PATH"].split(os.pathsep) == [str(python.parent.parent / "lib"), "/efa"]
-    assert env == {"LD_LIBRARY_PATH": "/efa", "KEEP": "yes"}
-
-
 def test_verl_pause_maps_to_vllm_scheduler_mode(neuron_vllm, monkeypatch):
     class Engine:
         async def pause_generation(self, *, mode="abort", clear_cache=True):

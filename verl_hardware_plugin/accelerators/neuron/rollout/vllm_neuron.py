@@ -7,9 +7,7 @@ import asyncio
 import inspect
 import logging
 import os
-import shlex
 import time
-from pathlib import Path
 
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy, PlacementGroupSchedulingStrategy
@@ -47,25 +45,6 @@ def serving_environment():
         if name in os.environ:
             environment[name] = os.environ[name]
     return environment
-
-
-def serving_runtime_env(environment):
-    """Launch GA vLLM with its own Transformers version, only on rollout servers."""
-    runtime = {"env_vars": environment}
-    python = os.environ.get("VERL_NEURON_ROLLOUT_PYTHON")
-    if python:
-        path = Path(python)
-        if not path.is_absolute() or not os.access(path, os.X_OK):
-            raise ValueError(f"VERL_NEURON_ROLLOUT_PYTHON must be an absolute executable path: {python}")
-        prefix = path.parent.parent
-        runtime["py_executable"] = shlex.quote(python)
-        runtime["env_vars"] = {
-            **environment,
-            "VIRTUAL_ENV": str(prefix),
-            "PATH": os.pathsep.join([str(path.parent), os.environ["PATH"]]),
-            "LD_LIBRARY_PATH": os.pathsep.join([str(prefix / "lib"), environment.get("LD_LIBRARY_PATH", "")]),
-        }
-    return runtime
 
 
 class NeuronVLLMHttpServer(vLLMHttpServer):
@@ -304,7 +283,7 @@ class NeuronVLLMReplica(vLLMReplica):
                 ray.remote(NeuronVLLMHttpServer)
                 .options(
                     num_cpus=1,
-                    runtime_env=serving_runtime_env(environment),
+                    runtime_env={"env_vars": environment},
                     scheduling_strategy=NodeAffinitySchedulingStrategy(node_id=nodes.pop(), soft=False),
                     name=f"neuron_vllm_server_{self.replica_rank}{self.name_suffix}",
                     max_concurrency=self.config.get("ray_actor_max_concurrency", 1024),

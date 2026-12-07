@@ -186,6 +186,7 @@ def sampling_runner():
 @pytest.mark.parametrize("greedy", [True, False])
 @pytest.mark.parametrize("num_requests,padded_rows", [(1, 1), (3, 4)])
 def test_native_logprobs_with_real_vllm_sampler(sampling_runner, topk, greedy, num_requests, padded_rows):
+    pytest.importorskip("vllm_neuron.functional.sampling")
     runner = sampling_runner(
         num_requests,
         greedy,
@@ -284,15 +285,17 @@ def test_cpu_sampling_scores_the_selected_token_and_preserves_batch(
 
 
 @pytest.mark.parametrize("compact", [True, False])
-def test_v1_worker_scores_the_selected_output_format(sampling_runner, compact):
-    from vllm_neuron.model.neuron_config import NeuronConfig
-    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
-
-    config = NeuronConfig.from_dict(
+def test_v1_worker_scores_the_selected_output_format(sampling_runner, compact, monkeypatch):
+    # Importing the real SDK runner probes the platform even when scoring CPU tensors.
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    config_module = pytest.importorskip("vllm_neuron.model.neuron_config")
+    config = config_module.NeuronConfig.from_dict(
         {"enable_structured_outputs": True, "on_device_sampling_config": {"full_vocab_gumbel": compact}}
     )
     if not hasattr(config, "return_sampled_token_scores"):
         pytest.skip("This runner predates the SDK 2.34 score output contract")
+    from vllm_neuron.vllm.worker.neuron_model_runner import NeuronModelRunner
+
     config.return_sampled_token_scores = compact
     vocab = 16384
     runner = sampling_runner(

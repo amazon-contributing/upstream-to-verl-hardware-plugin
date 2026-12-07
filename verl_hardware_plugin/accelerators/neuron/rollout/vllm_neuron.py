@@ -4,6 +4,7 @@
 """Native vLLM rollout using verl's HTTP server and generation lifecycle."""
 
 import asyncio
+import inspect
 import logging
 import os
 import time
@@ -117,6 +118,23 @@ def serving_environment():
 
 
 class NeuronVLLMHttpServer(vLLMHttpServer):
+    async def run_server(self, args):
+        await super().run_server(args)
+        # verl 0.9.1 closes its admission gate, then calls this engine with
+        # the old boolean spelling. Keep that gate and all cache/drain logic.
+        pause = self.engine.pause_generation
+        params = inspect.signature(pause).parameters
+        if "mode" in params and "wait_for_inflight_requests" not in params:
+
+            async def pause_compat(*, wait_for_inflight_requests=None, mode=None, clear_cache=True):
+                if wait_for_inflight_requests is not None:
+                    if mode is not None:
+                        raise TypeError("Pass either mode or wait_for_inflight_requests")
+                    mode = "wait" if wait_for_inflight_requests else "abort"
+                return await pause(mode="abort" if mode is None else mode, clear_cache=clear_cache)
+
+            self.engine.pause_generation = pause_compat
+
     async def collective_rpc(self, method, timeout=None, args=(), kwargs=None):
         # verl 0.9.1 awaits this RPC but drops the TP workers' acknowledgements.
         return await self.engine.collective_rpc(method=method, timeout=timeout, args=args, kwargs=kwargs)

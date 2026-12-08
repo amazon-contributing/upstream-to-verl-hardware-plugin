@@ -175,18 +175,27 @@ def checkpoint_engine():
         yield importlib.import_module("verl_hardware_plugin.accelerators.neuron.weight_sync.checkpoint_engine")
 
 
-def test_nixl_topology_is_local_and_assigns_every_replica(checkpoint_engine):
-    actor = {
+def actor_metadata(node="host-a"):
+    return {
         "schedule": [("model.norm.weight", (4,), "bfloat16")],
         "bucket_size": 1024,
+        "node": node,
         "host": "localhost",
         "port": 12345,
         "timeout_s": 30,
     }
-    metadata = [actor, actor.copy(), {"rollout_tp": 2}, {"rollout_tp": 2}]
+
+
+def rollout_metadata(node="host-a", host="10.0.0.1", rollout_tp=2):
+    return {"rollout_tp": rollout_tp, "node": node, "host": host}
+
+
+def test_nixl_topology_is_local_and_assigns_every_replica(checkpoint_engine):
+    metadata = [actor_metadata(), actor_metadata(), rollout_metadata(), rollout_metadata()]
     trainer, rollout = checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(2, 2, metadata)
     assert len(trainer["spec"]) == 2
     assert rollout["replica_index"] == [0, 1]
+    assert trainer["receivers"] == [[(0, 0), (1, 0)], [(0, 1), (1, 1)]]
     assert trainer["spec"][0].receiver(1) == {
         "store_host": "localhost",
         "store_port": 12345,
@@ -256,6 +265,7 @@ def test_sync_transfers_only_resident_weights_and_skips_empty_buckets(checkpoint
         layout=layout,
         endpoints={(0, tp_rank): sender},
         plans={(0, tp_rank): plans},
+        peers={0: "10.0.0.2"},
         device_groups=[],
         export_group=object(),
         device=torch.device("cpu"),
@@ -281,8 +291,58 @@ def test_sync_transfers_only_resident_weights_and_skips_empty_buckets(checkpoint
         torch.testing.assert_close(tensors["norm.weight"], updated["norm.weight"])
 
 
-@pytest.mark.parametrize("world_size,replicas,rollout_tp", [(32, 4, 8), (2, 1, 2), (3, 2, 4), (8, 1, 2)])
-def test_nixl_fanout_assigns_every_receiver_once(checkpoint_engine, monkeypatch, world_size, replicas, rollout_tp):
+def test_nixl_topology_across_hosts_names_every_receiver_host(checkpoint_engine):
+    metadata = [actor_metadata("trainer")] * 4 + [
+        rollout_metadata("rollout-a", "10.0.0.2"),
+        rollout_metadata("rollout-b", "10.0.0.3"),
+    ]
+    trainer, rollout = checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(4, 2, metadata)
+    assert sorted(key for keys in trainer["receivers"] for key in keys) == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert [len(keys) for keys in trainer["receivers"]] == [1, 1, 1, 1]
+    assert trainer["peers"] == [{0: "10.0.0.2", 1: "10.0.0.3"}] * 4
+    assert trainer["spec"][0].store_host == "localhost"
+
+
+@pytest.mark.parametrize("missing", ["node", "host"])
+def test_nixl_topology_rejects_a_replica_without_its_host(checkpoint_engine, missing):
+    replica = rollout_metadata()
+    del replica[missing]
+    with pytest.raises(ValueError, match="report its Ray node"):
+        checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(
+            1, 2, [actor_metadata(), rollout_metadata(), replica]
+        )
+
+
+def connect_instance(rank, world_size):
+    return SimpleNamespace(
+        rank=rank,
+        world_size=world_size,
+        connected=False,
+        endpoints={},
+        plans={},
+        device="neuron",
+        core=rank,
+        schedule=[],
+        layout=SimpleNamespace(buckets=[]),
+    )
+
+
+@pytest.mark.parametrize(
+    "actor_nodes,replica_nodes,rollout_tp",
+    [
+        (["a"] * 32, ["a"] * 4, 8),
+        (["a"] * 2, ["a"], 2),
+        (["a"] * 3, ["a"] * 2, 4),
+        (["a"] * 8, ["a"], 2),
+        (["a"] * 2, ["b"], 2),
+        (["a"] * 64, ["b"] * 8, 8),
+        (["a"] * 4 + ["b"] * 4, ["c"] * 3, 2),
+        (["a"] * 4 + ["b"] * 4, ["a", "b"], 4),
+    ],
+)
+def test_nixl_fanout_assigns_every_receiver_once(
+    checkpoint_engine, monkeypatch, actor_nodes, replica_nodes, rollout_tp
+):
     stores = []
 
     def control_store(spec, *, master):
@@ -293,28 +353,75 @@ def test_nixl_fanout_assigns_every_receiver_once(checkpoint_engine, monkeypatch,
     monkeypatch.setattr(
         checkpoint_engine, "NixlEndpoint", lambda *args, **kwargs: SimpleNamespace(store=Mock(get=lambda key: b"{}"))
     )
-    spec = SimpleNamespace(replicas=replicas, rollout_tp=rollout_tp, timeout_s=30)
-    ownership = []
-    loads = []
+    world_size, replicas = len(actor_nodes), len(replica_nodes)
+    metadata = [actor_metadata(node) for node in actor_nodes]
+    metadata += [rollout_metadata(node, f"10.0.1.{index}", rollout_tp) for index, node in enumerate(replica_nodes)]
+    trainer, _ = checkpoint_engine.NeuronNixlCheckpointEngine.build_topology(world_size, replicas, metadata)
+    ownership, loads, pairs = [], [], []
     for rank in range(world_size):
-        instance = SimpleNamespace(
-            rank=rank,
-            world_size=world_size,
-            connected=False,
-            endpoints={},
-            plans={},
-            device="neuron",
-            core=rank,
-            schedule=[],
-            layout=SimpleNamespace(buckets=[]),
+        instance = connect_instance(rank, world_size)
+        checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(
+            instance, trainer["spec"][rank], trainer["receivers"][rank], trainer["peers"][rank]
         )
-        checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(instance, spec)
         assert instance.connected
         ownership.extend(instance.endpoints)
         loads.append(len(instance.endpoints))
+        pairs.extend((actor_nodes[rank], replica_nodes[replica]) for replica, _ in instance.endpoints)
     assert sorted(ownership) == [(replica, rank) for replica in range(replicas) for rank in range(rollout_tp)]
     assert max(loads) - min(loads) <= 1
     assert stores == [True, *([False] * (world_size - 1))]
+    if set(replica_nodes) <= set(actor_nodes):
+        assert all(sender == receiver for sender, receiver in pairs)
+
+
+def test_reconnect_with_another_assignment_is_rejected(checkpoint_engine, monkeypatch):
+    monkeypatch.setattr(checkpoint_engine, "control_store", lambda spec, *, master: object())
+    monkeypatch.setattr(
+        checkpoint_engine, "NixlEndpoint", lambda *args, **kwargs: SimpleNamespace(store=Mock(get=lambda key: b"{}"))
+    )
+    spec = SimpleNamespace(replicas=1, rollout_tp=2, timeout_s=30)
+    instance = connect_instance(0, 1)
+    checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(instance, spec, [[0, 0], [0, 1]], {0: "10.0.0.2"})
+    checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(instance, spec, [[0, 0], [0, 1]], {0: "10.0.0.2"})
+    with pytest.raises(ValueError, match="cannot change"):
+        checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(instance, spec, [[0, 1]], {0: "10.0.0.2"})
+
+
+def test_missing_receiver_is_named_with_its_host(checkpoint_engine, monkeypatch):
+    def get(key):
+        raise torch.distributed.DistStoreError("wait timeout after 30000ms, keys: /replica-1-tp-0/inventory")
+
+    monkeypatch.setattr(checkpoint_engine, "control_store", lambda spec, *, master: object())
+    monkeypatch.setattr(checkpoint_engine, "NixlEndpoint", lambda *args, **kwargs: SimpleNamespace(store=Mock(get=get)))
+    spec = SimpleNamespace(replicas=2, rollout_tp=1, timeout_s=30)
+    instance = connect_instance(0, 1)
+    with pytest.raises(RuntimeError, match="replica 1 TP rank 0 on 10.0.0.7 failed: wait timeout") as raised:
+        checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(instance, spec, [[1, 0]], {1: "10.0.0.7"})
+    assert isinstance(raised.value.__cause__, torch.distributed.DistStoreError)
+    assert not instance.connected
+
+
+@pytest.mark.parametrize("stage", ["register", "push"])
+def test_unreachable_receiver_fails_the_export_with_its_host(checkpoint_engine, monkeypatch, stage):
+    monkeypatch.setattr(checkpoint_engine, "pack_box", lambda *args: None)
+    monkeypatch.setattr(checkpoint_engine, "local_parameters", lambda weights, device: {})
+    monkeypatch.setattr(torch.distributed, "barrier", lambda **kwargs: None)
+    endpoint = SimpleNamespace(buffer=torch.zeros(4), register=Mock(), push=Mock())
+    getattr(endpoint, stage).side_effect = TimeoutError("NIXL HBM write timed out")
+    instance = SimpleNamespace(
+        connected=True,
+        layout=SimpleNamespace(buckets=[SimpleNamespace(buf_numel=4)], copies=[[]]),
+        endpoints={(0, 1): endpoint},
+        plans={(0, 1): [SimpleNamespace(numel=4)]},
+        peers={0: "10.0.0.9"},
+        device_groups=[],
+        export_group=object(),
+        device=torch.device("cpu"),
+        rank=0,
+    )
+    monkeypatch.setattr(checkpoint_engine, "slot_numel_for", lambda plans: 4)
+    with pytest.raises(RuntimeError, match="replica 0 TP rank 1 on 10.0.0.9 failed: NIXL HBM write timed out"):
+        asyncio.run(checkpoint_engine.NeuronNixlCheckpointEngine.send_weights(instance, []))
 
 
 def test_master_store_keeps_the_port_it_binds(checkpoint_engine, monkeypatch):
@@ -329,7 +436,12 @@ def test_master_store_keeps_the_port_it_binds(checkpoint_engine, monkeypatch):
 
     monkeypatch.setattr(checkpoint_engine, "control_store", control_store)
     monkeypatch.setitem(
-        sys.modules, "ray", SimpleNamespace(util=SimpleNamespace(get_node_ip_address=lambda: "10.0.0.1"))
+        sys.modules,
+        "ray",
+        SimpleNamespace(
+            util=SimpleNamespace(get_node_ip_address=lambda: "10.0.0.1"),
+            get_runtime_context=lambda: SimpleNamespace(get_node_id=lambda: "node-a"),
+        ),
     )
     monkeypatch.setattr(
         checkpoint_engine, "NixlEndpoint", lambda *args, **kwargs: SimpleNamespace(store=Mock(get=lambda key: b"{}"))
@@ -350,9 +462,9 @@ def test_master_store_keeps_the_port_it_binds(checkpoint_engine, monkeypatch):
     )
     for _ in range(2):
         metadata = checkpoint_engine.NeuronNixlCheckpointEngine.prepare(instance)
-        assert (metadata["host"], metadata["port"]) == ("10.0.0.1", 43210)
+        assert (metadata["host"], metadata["port"], metadata["node"]) == ("10.0.0.1", 43210, "node-a")
     checkpoint_engine.NeuronNixlCheckpointEngine.init_process_group(
-        instance, SimpleNamespace(replicas=1, rollout_tp=1, timeout_s=30)
+        instance, SimpleNamespace(replicas=1, rollout_tp=1, timeout_s=30), [[0, 0]], {0: "10.0.0.2"}
     )
     assert created == [(0, True)]
     assert instance.store is instance.master_store

@@ -123,6 +123,14 @@ def serving_environment():
 
 
 class NeuronVLLMHttpServer(vLLMHttpServer):
+    def _init_model_config(self, model_config):
+        model_config = super()._init_model_config(model_config)
+        if model_config.lora_rank > 0 or (model_config.lora or {}).get("rank", 0) > 0:
+            # Workers merge adapter updates into the resident weights (adapter_merge.py), so the engine
+            # serves the merged model: no vLLM LoRA engine arguments and no LoRARequest per generation.
+            model_config.lora["merge"] = True
+        return model_config
+
     async def run_server(self, args):
         await super().run_server(args)
         # verl 0.9.1 closes its admission gate, then calls this engine with

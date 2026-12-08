@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial, wraps
 from pathlib import Path
 from shutil import rmtree
@@ -30,6 +30,7 @@ from .checkpoint import NeuronCheckpointManager
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
 from .data_parallel import batch_backend
+from .lora import adapter_tensors, converter_config, disabled_adapters, lora_spec
 from .seq_buckets import resolve_seq_ladder, seq_width_for
 from .tensor_parallel import token_statistics
 
@@ -88,6 +89,7 @@ def native_config_overrides(
     sequence_parallel=False,
     fuse_qkv=True,
     dense_ring_attention=False,
+    lora=None,
 ):
     """Scope Neuron defaults to construction of this worker's TorchTitan trainer."""
     from torchtitan.models import qwen3
@@ -102,6 +104,8 @@ def native_config_overrides(
         return original_layers(*args, **kwargs)
 
     def model_registry(*args, **kwargs):
+        if lora is not None:
+            kwargs["converters"] = [*(kwargs.get("converters") or ()), converter_config(lora)]
         spec = original_registry(*args, **kwargs)
         spec.model.enable_weight_tying = bool(hf_config.tie_word_embeddings)
         if dense_ring_attention and not hybrid:
@@ -212,6 +216,10 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             if any(getattr(engine_config, name) != getattr(_actor_engine.engine_config, name) for name in dimensions):
                 raise ValueError("A colocated Trainium reference must use the actor's parallel dimensions")
             parallel_dims = _actor_engine.parallel_dims
+        # verl computes reference log-probs with the actor's adapters disabled when LoRA is on.
+        self.lora = None if engine_config.forward_only else lora_spec(model_config)
+        if self.lora is not None and not engine_config.fuse_qkv:
+            raise ValueError("Trainium LoRA targets the fused QKV linear; keep fuse_qkv=true")
         with native_config_overrides(
             model_config.hf_config,
             optimizer_config,
@@ -219,6 +227,7 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             sequence_parallel=engine_config.enable_sequence_parallel,
             fuse_qkv=engine_config.fuse_qkv,
             dense_ring_attention=engine_config.dense_ring_attention,
+            lora=self.lora,
         ):
             super().__init__(model_config, engine_config, optimizer_config, checkpoint_config)
         # FSDP shards over dp_shard x cp. verl scales its loss by DP only.
@@ -332,7 +341,18 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
                 )
         return loss, {"model_output": detach_tree(model_output), "loss": loss.detach().item(), "metrics": metrics}
 
+    def _adapter_tensors(self):
+        return adapter_tensors(self.module, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
+
+    def disable_adapter(self):
+        if self.lora is None:
+            return nullcontext()
+        return disabled_adapters(self.module)
+
     def get_per_tensor_param(self, **kwargs):
+        if self.lora is not None:
+            # Full host adapters in HF names; the frozen base is already resident on every rollout worker.
+            return iter(self._adapter_tensors().items()), None
         # verl passes this iterable directly to neuron_nixl.send_weights. Keep
         # the DTensors intact so the sender can read only its local shards.
         (model,) = self.module

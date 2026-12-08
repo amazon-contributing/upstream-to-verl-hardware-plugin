@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import contextmanager, nullcontext
 from functools import partial, wraps
 from pathlib import Path
@@ -342,7 +343,10 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
         return loss, {"model_output": detach_tree(model_output), "loss": loss.detach().item(), "metrics": metrics}
 
     def _adapter_tensors(self):
-        return adapter_tensors(self.module, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
+        started = time.monotonic()
+        adapters = adapter_tensors(self.module, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
+        self.adapter_gather_s = time.monotonic() - started
+        return adapters
 
     def disable_adapter(self):
         if self.lora is None:

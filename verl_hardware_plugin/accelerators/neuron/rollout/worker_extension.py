@@ -227,8 +227,18 @@ class NeuronWorkerExtension:
                         slot if state.merge is None else slot.to("cpu"), plan, state.tensors, state.kernels
                     )
                 )
+        received = time.monotonic()
         if state.merge is not None:
             applied = state.merge.apply(state.tensors)
+            # Measurement line for the device-merge comparison; this process has no log handler.
+            print(
+                "NEURON-LORA-TIMING "
+                + json.dumps(
+                    {"tp_rank": state.rank, "receive_s": received - started, **state.merge.timing},
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
         logger.info(
             "neuron_nixl TP rank %d applied %d pieces of %d buckets in %.2fs",
             state.rank,

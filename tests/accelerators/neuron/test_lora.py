@@ -255,6 +255,7 @@ def loopback(checkpoint_engine, schedule, inventory, tp_rank, tp_size):
     shapes = {name: shape for name, shape, dtype in schedule}
     engine = SimpleNamespace(
         connected=True,
+        engine=SimpleNamespace(adapter_gather_s=0.0),
         layout=None,
         buckets=buckets,
         schedule=schedule,

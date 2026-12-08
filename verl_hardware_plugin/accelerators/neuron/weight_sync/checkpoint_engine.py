@@ -181,7 +181,12 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
         started = time.monotonic()
         if self.layout is None:
             self._send_adapters(weights)
-            return {"timing_s/neuron_nixl/send": time.monotonic() - started} if self.rank == 0 else {}
+            if self.rank:
+                return {}
+            return {
+                "timing_s/neuron_nixl/gather": self.engine.adapter_gather_s,
+                "timing_s/neuron_nixl/send": time.monotonic() - started,
+            }
         buckets = self.layout.buckets
         local = local_parameters(weights, self.device)
         for key, endpoint in self.endpoints.items():

@@ -9,6 +9,7 @@ The resident tensors keep their storage, so the compiled graphs are unchanged.
 """
 
 import re
+import time
 from math import prod
 
 import torch
@@ -68,8 +69,10 @@ class AdapterMerge:
     def apply(self, adapters):
         """Write W0 + B @ A into every adapted resident tensor; returns the merged piece count."""
         applied = 0
+        self.timing = {"merge_s": 0.0, "copy_s": 0.0}
         with torch.no_grad():
             for target, pieces in self.pieces.items():
+                started = time.monotonic()
                 base = self.base[target]
                 staged = base.clone()
                 for prefix, piece in pieces:
@@ -82,5 +85,8 @@ class AdapterMerge:
                     region = _slices(piece.dst_box)
                     staged[region] = base[region].float() + delta
                     applied += 1
+                copied = time.monotonic()
                 self.tensors[target].copy_(staged)
+                self.timing["merge_s"] += copied - started
+                self.timing["copy_s"] += time.monotonic() - copied
         return applied

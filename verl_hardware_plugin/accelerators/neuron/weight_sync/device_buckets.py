@@ -14,6 +14,29 @@ from torch.distributed.tensor import DTensor
 
 from .weight_layout import plan_buckets
 
+# The pinned Trainium2 runtime rejects large all-reduces on multi-device groups
+# (40 MiB channel limit). Tile the collective independently of the NIXL slot.
+ALL_REDUCE_TILE_BYTES = 32 * 1024 * 1024
+
+
+def mesh_axis_groups(parallel_dims):
+    """Groups of the training mesh axes; summing along each in turn reduces over the whole actor pool.
+
+    A full actor pool can span a set of cores for which Neuron has no single collective.
+    """
+    axes = (parallel_dims.get_optional_mesh(axis) for axis in ("tp", "fsdp", "dp_replicate"))
+    return [mesh.get_group() for mesh in axes if mesh is not None and mesh.size() > 1]
+
+
+def sum_int32(words, groups):
+    """All-reduce INT32 words along each group in tiles that start at storage offset zero."""
+    for tile in words.split(ALL_REDUCE_TILE_BYTES // 4):
+        source = tile.clone() if tile.storage_offset() else tile
+        for group in groups:
+            dist.all_reduce(source, group=group)
+        if source is not tile:
+            tile.copy_(source)
+
 
 @dataclass(frozen=True)
 class Shard:

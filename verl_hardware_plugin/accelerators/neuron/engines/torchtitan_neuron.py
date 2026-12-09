@@ -26,12 +26,13 @@ from verl.workers.engine.torchtitan import transformer_impl as titan_impl
 from verl.workers.engine.torchtitan.transformer_impl import TorchTitanEngineWithLMHead
 from verl.workers.engine.utils import detach_tree
 
+from ..weight_sync.device_buckets import mesh_axis_groups
 from .batch import host_jagged, padded_inputs
 from .checkpoint import NeuronCheckpointManager
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
 from .data_parallel import batch_backend
-from .lora import adapter_tensors, converter_config, disabled_adapters, lora_spec
+from .lora import AdapterGather, adapter_tensors, converter_config, disabled_adapters, lora_spec
 from .seq_buckets import resolve_seq_ladder, seq_width_for
 from .tensor_parallel import token_statistics
 
@@ -219,6 +220,7 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             parallel_dims = _actor_engine.parallel_dims
         # verl computes reference log-probs with the actor's adapters disabled when LoRA is on.
         self.lora = None if engine_config.forward_only else lora_spec(model_config)
+        self.adapter_gather = None
         if self.lora is not None and not engine_config.fuse_qkv:
             raise ValueError("Trainium LoRA targets the fused QKV linear; keep fuse_qkv=true")
         with native_config_overrides(
@@ -344,7 +346,13 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
 
     def _adapter_tensors(self):
         started = time.monotonic()
-        adapters = adapter_tensors(self.module, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config)
+        if self.adapter_gather is None:
+            groups = mesh_axis_groups(self.parallel_dims)
+            self.adapter_gather = AdapterGather(self.module, groups, self.checkpointer.pg, self.trainer.device)
+        factors = self.adapter_gather(self.module)
+        adapters = adapter_tensors(
+            self.module, factors, self.checkpointer.sd_adapter.to_hf, self.model_config.hf_config
+        )
         self.adapter_gather_s = time.monotonic() - started
         return adapters
 

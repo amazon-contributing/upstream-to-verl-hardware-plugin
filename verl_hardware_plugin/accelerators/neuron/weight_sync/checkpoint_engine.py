@@ -16,14 +16,10 @@ import torch
 from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegistry
 
 from ..runtime import physical_core
-from .device_buckets import DeviceBucketLayout, local_parameters
+from .device_buckets import ALL_REDUCE_TILE_BYTES, DeviceBucketLayout, local_parameters, mesh_axis_groups
 from .nixl_transport import NixlEndpoint, NixlTopology, control_store
 from .streaming import validate_box_coverage
 from .weight_layout import pack_box, plan_box, plan_buckets, slot_numel_for
-
-# The pinned Trainium2 runtime rejects large all-reduces on multi-device groups
-# (40 MiB channel limit). Tile the collective independently of the NIXL slot.
-_ALL_REDUCE_TILE_BYTES = 32 * 1024 * 1024
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -56,7 +52,7 @@ def _reduce_bucket(buffer, groups):
     # Signed BF16 words fit exactly in the native INT32 sum. Bitcast outside
     # the compiled conversions so Neuron preserves negative zero and NaN payloads.
     cast = _compiled_word_cast()
-    for tile in buffer.split(_ALL_REDUCE_TILE_BYTES // 4):
+    for tile in buffer.split(ALL_REDUCE_TILE_BYTES // 4):
         source = tile.clone() if tile.storage_offset() else tile
         words = cast(source.view(torch.int16), torch.int32)
         for group in groups:
@@ -81,12 +77,7 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
         self.core = physical_core(os.environ["NEURON_RT_VISIBLE_CORES"], int(os.environ.get("LOCAL_RANK", "0")))
         self.endpoints, self.plans = {}, {}
         self.export_group = torch.distributed.new_group(backend="gloo", timeout=timedelta(seconds=self.timeout_s))
-
-        # A full actor pool can span a set of cores for which Neuron has no
-        # single collective. Successive sums along the training mesh axes
-        # reduce over the same Cartesian product using supported replica groups.
-        axes = (self.engine.parallel_dims.get_optional_mesh(axis) for axis in ("tp", "fsdp", "dp_replicate"))
-        self.device_groups = [mesh.get_group() for mesh in axes if mesh is not None and mesh.size() > 1]
+        self.device_groups = mesh_axis_groups(self.engine.parallel_dims)
         if self.engine.lora is not None:
             # LoRA exports full host adapters by HF name; the live-shard layout covers base weights only.
             self.layout = None

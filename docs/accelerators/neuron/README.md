@@ -370,6 +370,41 @@ RUN_DIR="$NEURON_EXAMPLE_DIR/runs/longer-$(date +%Y%m%d-%H%M%S)" \
   trainer.total_training_steps=20 trainer.test_freq=5
 ```
 
+### Profile training and rollout
+
+The plugin adds two `contents` values to verl's torch profiler. Both capture a
+Neuron Runtime (NRT) profile in addition to the usual torch trace:
+
+| Value | Captures | Cost |
+| --- | --- | --- |
+| `neuron` | System profile: NRT, host CPU and host memory events | Lightweight |
+| `neuron_device` | The system profile and the device profile (hardware instructions of each graph) | About 5 GB of device memory per profiled core |
+
+This example profiles step 2 on rank 0 of the actor and of the rollout. It
+records one update mini-batch and rollout engine steps 32 to 96:
+
+```bash
+bash "$PLUGIN_DIR/scripts/accelerators/neuron/run_neuron.sh" \
+  global_profiler.tool=torch 'global_profiler.steps=[2]' global_profiler.save_path="$RUN_DIR/profile" \
+  actor_rollout_ref.actor.profiler.enable=True 'actor_rollout_ref.actor.profiler.ranks=[0]' \
+  'actor_rollout_ref.actor.profiler.tool_config.torch.contents=[neuron,cpu]' \
+  actor_rollout_ref.actor.profiler.tool_config.torch.discrete=True \
+  actor_rollout_ref.actor.profiler.tool_config.torch.schedule.active=1 \
+  actor_rollout_ref.actor.profiler.tool_config.torch.schedule.repeat=1 \
+  actor_rollout_ref.rollout.profiler.tool_config.torch.profile_token_start=32 \
+  actor_rollout_ref.rollout.profiler.tool_config.torch.profile_token_end=96
+```
+
+The rollout inherits the actor's `enable`, `ranks` and `contents`. Training
+sessions go to `$RUN_DIR/profile/neuron/<role>_step<k>_rank<r>/`, and rollout
+sessions go to `$RUN_DIR/profile/agent_loop_rollout_replica_<r>/`. Open a session with
+`neuron-explorer view -d <session>`, or print its per-graph summary with
+`--output-format summary-json`. Each process sees its own logical core as core 0.
+`NEURON_PROFILE_CAPTURE_NC` (default `0,1`, the two physical cores of the logical
+core at LNC=2) selects the captured cores. `NEURON_PROFILE_NEFF_CACHE_DIR` points
+the training profile at the NEFF cache, which `neuron-explorer` needs to resolve
+the device profile.
+
 ### Qwen3.8-27B text rollout
 
 The 27B checkpoint uses the Hugging Face architecture IDs `qwen3_5` and

@@ -4,6 +4,7 @@
 """Native vLLM rollout using verl's HTTP server and generation lifecycle."""
 
 import asyncio
+import importlib
 import inspect
 import logging
 import os
@@ -16,6 +17,7 @@ from verl.single_controller.ray.base import RayResourcePool
 from verl.workers.rollout.replica import RolloutMode
 from verl.workers.rollout.vllm_rollout.vllm_async_server import vLLMHttpServer, vLLMReplica
 
+from ..profilers import install_rollout_profiler, rollout_profiler_config, wants_neuron
 from ..runtime import CoreLease
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,8 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 SPECULATIVE_METHODS = ("dflash", "eagle3")  # the methods vLLM-Neuron's V1 runner implements
 DEVICE_SAMPLER_MAX_TOP_K = 256
+
+install_rollout_profiler(importlib.import_module("verl.workers.rollout.vllm_rollout.vllm_async_server"))
 
 
 def unfiltered_sampling(params, *, required):
@@ -177,6 +181,14 @@ class NeuronVLLMHttpServer(vLLMHttpServer):
 
     def _preprocess_engine_kwargs(self, engine_kwargs):
         super()._preprocess_engine_kwargs(engine_kwargs)
+        controller = getattr(self, "profiler_controller", None)
+        contents = getattr(getattr(controller, "tool_config", None), "contents", None)
+        if controller is not None and wants_neuron(contents) and self._should_profile():
+            from verl.utils.profiler.config import rollout_trace_dir
+
+            engine_kwargs.setdefault("additional_config", {})["neuron_profiler"] = rollout_profiler_config(
+                controller.tool_config, rollout_trace_dir(controller.config, self.replica_rank)
+            )
         visible = os.environ.pop("NEURON_RT_VISIBLE_CORES", None)
         if visible:
             os.environ["NEURON_VISIBLE_DEVICES"] = visible

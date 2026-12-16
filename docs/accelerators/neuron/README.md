@@ -249,6 +249,14 @@ trainer:
 YAML
 ```
 
+For a long-context actor that runs out of device memory during backward, set
+`activation_checkpoint: full` and `checkpoint_input_offload_interval: 2` on the actor’s
+TorchTitan engine. This stores the saved input of every second transformer block in CPU
+memory until backward needs it. A value of 1 selects every block; 0 (default) keeps the
+existing behavior. For distributed tensors, only the local shard travels. This trades
+host memory and copy time for device memory and does not offload model weights or Adam
+state. Forward-only reference scoring does not offload activations.
+
 The training sequence length is `512 + 512 = 1024`. Keep
 `torchtitan.max_seq_len` equal to the prompt plus response limit and divisible by
 512 when changing these values. This backend uses fixed micro-batches and padded

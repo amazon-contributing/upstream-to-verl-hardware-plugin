@@ -16,6 +16,8 @@ class NeuronTorchtitanEngineConfig(TorchtitanEngineConfig):
     spmd_backend: str = "default"
     max_seq_len: int = 1024
     activation_checkpoint: str = "none"
+    # 0 disables CPU storage; N selects every Nth full-checkpoint input, counting from one.
+    checkpoint_input_offload_interval: int = 0
     enable_sequence_parallel: bool = False
     # The fused wqkv state-dict hook gathers each layer's full wqkv on every rank; disable for large models.
     fuse_qkv: bool = True
@@ -43,6 +45,11 @@ class NeuronTorchtitanEngineConfig(TorchtitanEngineConfig):
             raise ValueError("Trainium v1 does not support parameter offload or packed inputs")
         if self.max_seq_len is None or self.max_seq_len <= 0 or self.max_seq_len % 512:
             raise ValueError("Trainium max_seq_len must be a positive multiple of 512")
+        interval = self.checkpoint_input_offload_interval
+        if type(interval) is not int or interval < 0:
+            raise ValueError("checkpoint_input_offload_interval must be a nonnegative integer")
+        if interval and self.activation_checkpoint != "full":
+            raise ValueError("checkpoint_input_offload_interval requires activation_checkpoint=full")
         if self.dtype != "bfloat16":
             raise ValueError("Trainium v1 requires dtype=bfloat16")
         if not isinstance(self.log_prob_chunk_size, int) or self.log_prob_chunk_size < 0:

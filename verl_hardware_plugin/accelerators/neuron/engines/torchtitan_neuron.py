@@ -27,6 +27,7 @@ from verl.workers.engine.utils import detach_tree
 
 from .batch import host_jagged, padded_inputs
 from .checkpoint import NeuronCheckpointManager
+from .checkpoint_inputs import offload_checkpoint_inputs
 from .compat import configure_torch_compile_for_neuron
 from .config import NeuronTorchtitanEngineConfig
 from .data_parallel import batch_backend
@@ -269,6 +270,10 @@ class TorchTitanNeuronEngineWithLMHead(TorchTitanEngineWithLMHead):
             for module in self.module:
                 module.requires_grad_(False)
         else:
+            interval = self.engine_config.checkpoint_input_offload_interval
+            if interval:
+                (model,) = self.module  # Neuron does not support pipeline parallelism.
+                offload_checkpoint_inputs(model.layers.children(), interval)
             _actor_engine = self
         for state in self.checkpointer.states.values():
             if hasattr(state, "cached_state_dict"):

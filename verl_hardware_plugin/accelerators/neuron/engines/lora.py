@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
-from ..weight_sync.device_buckets import describe, owned_shards, sum_int32
+from ..weight_sync.device_buckets import all_reduce_sum_int32, describe, owned_shards
 from .snapshots import _sharded_parameters
 
 # HF projection names verl accepts in model.target_modules, and the TorchTitan
@@ -146,7 +146,7 @@ class AdapterGather:
             value = factors[name]
             local = value.to_local() if isinstance(value, DTensor) else value
             _write(words, self.offsets[name][0], shard, local.to(self.device))
-        sum_int32(words, self.groups)
+        all_reduce_sum_int32(words, self.groups)
         values = words.cpu().view(torch.float32)
         return {name: values[start : start + prod(shape)].view(shape) for name, (start, shape) in self.offsets.items()}
 

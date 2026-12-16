@@ -28,7 +28,7 @@ def mesh_axis_groups(parallel_dims):
     return [mesh.get_group() for mesh in axes if mesh is not None and mesh.size() > 1]
 
 
-def sum_int32(words, groups):
+def all_reduce_sum_int32(words, groups):
     """All-reduce INT32 words along each group in tiles that start at storage offset zero."""
     for tile in words.split(ALL_REDUCE_TILE_BYTES // 4):
         source = tile.clone() if tile.storage_offset() else tile

@@ -18,7 +18,6 @@ from verl.checkpoint_engine.base import CheckpointEngine, CheckpointEngineRegist
 from ..runtime import physical_core
 from .device_buckets import DeviceBucketLayout, local_parameters
 from .nixl_transport import NixlEndpoint, NixlTopology, control_store
-from .placement import assign_receivers
 from .streaming import validate_box_coverage
 from .weight_layout import pack_box, plan_box, slot_numel_for
 
@@ -95,7 +94,6 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
         import ray
 
         metadata = {"role": "actor", "schedule": self.schedule, "bucket_size": self.bucket_size}
-        metadata["node"] = ray.get_runtime_context().get_node_id()
         if self.rank == 0:
             host = ray.util.get_node_ip_address()
             if getattr(self, "master_store", None) is None:
@@ -128,13 +126,10 @@ class NeuronNixlCheckpointEngine(CheckpointEngine):
             timeout_s=master["timeout_s"],
             replicas=rollout_world_size,
         )
-        if any(not item.get("node") for item in metadata) or any(not item.get("host") for item in replicas):
-            raise ValueError("Every trainer rank and rollout replica must report its Ray node for NIXL placement")
+        if any(not item.get("host") for item in replicas):
+            raise ValueError("Every rollout replica must report its host for NIXL weight sync")
         keys = [(replica, rank) for replica in range(rollout_world_size) for rank in range(spec.rollout_tp)]
-        owners = assign_receivers([item["node"] for item in actors], [replicas[replica]["node"] for replica, _ in keys])
-        receivers = [[] for _ in actors]
-        for key, owner in zip(keys, owners, strict=True):
-            receivers[owner].append(key)
+        receivers = [keys[sender :: len(actors)] for sender in range(len(actors))]
         hosts = {replica: item["host"] for replica, item in enumerate(replicas)}
         actor_args = {
             "spec": [spec] * actor_wg_world_size,

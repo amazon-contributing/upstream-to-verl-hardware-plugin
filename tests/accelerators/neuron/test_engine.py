@@ -165,7 +165,7 @@ def test_forward_does_not_gather_vocabulary_logits():
 
     predictions = Mock(spec=DTensor)
     model = Mock(return_value=predictions)
-    engine = SimpleNamespace(module=[model])
+    engine = SimpleNamespace(lora=None, module=[model])
     inputs, positions = object(), object()
     output = TorchTitanNeuronEngineWithLMHead.model_forward_step(
         engine, inputs=inputs, extra_inputs={"positions": positions}, extra_kwargs={"attention_masks": None}
@@ -262,6 +262,6 @@ def test_nixl_bridge_refuses_cpu_fallback(monkeypatch):
 def test_weight_export_reads_live_parameters_without_state_dict():
     model = torch.nn.Linear(3, 2)
     model.state_dict = Mock(side_effect=AssertionError("weight sync invoked a state-dict hook"))
-    engine = SimpleNamespace(module=[model])
+    engine = SimpleNamespace(lora=None, module=[model])
     params, metadata = TorchTitanNeuronEngineWithLMHead.get_per_tensor_param(engine)
     assert dict(params)["weight"] is model.weight and metadata is None

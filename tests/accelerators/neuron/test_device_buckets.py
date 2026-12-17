@@ -219,6 +219,7 @@ def run_actor(rank, store):
     hf = SimpleNamespace(num_attention_heads=4, num_key_value_heads=2, head_dim=4, tie_word_embeddings=True)
     adapter = Qwen3StateDictAdapter(None, None)
     actor = object.__new__(titan.TorchTitanNeuronEngineWithLMHead)
+    actor.lora = None
     actor.parallel_dims = SimpleNamespace(get_optional_mesh=lambda axis: mesh if axis == "tp" else None)
     actor.model_config = SimpleNamespace(hf_config=hf)
     actor.trainer = SimpleNamespace(device=torch.device("neuron:0"))
@@ -235,7 +236,7 @@ def run_actor(rank, store):
         with ExitStack() as stack:
             guard_sender(stack)
             stack.enter_context(patch.object(titan, "_actor_engine", actor))
-            stack.enter_context(patch.object(checkpoint_engine, "_ALL_REDUCE_TILE_BYTES", 64))
+            stack.enter_context(patch.object(checkpoint_engine, "ALL_REDUCE_TILE_BYTES", 64))
             if step == 0:
                 sender = NeuronNixlCheckpointEngine(bucket_size=128, timeout_s=180)
             metadata = [None, None]
